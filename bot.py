@@ -1,6 +1,7 @@
 import discord
 import os
 from discord.ext import commands
+from discord import utils # Added this for the timestamp
 
 # Securely pull your IDs from Railway Environment Variables
 TOKEN = os.getenv('DISCORD_TOKEN')
@@ -26,28 +27,25 @@ async def ping(ctx):
 
 @bot.event
 async def on_member_update(before, after):
-    # This helps us track activity in the Railway logs
     role = discord.utils.get(after.guild.roles, id=FORBIDDEN_ROLE_ID)
     
     if not role:
         return
 
-    # Logic: If they have the role now, but didn't have it 'before'
     if role in after.roles and role not in before.roles:
         print(f"🎯 Target role '{role.name}' detected on {after.name}!")
         
         log_channel = bot.get_channel(LOG_CHANNEL_ID)
         
         if log_channel:
-            # Create the embed message
+            # FIX: We put the timestamp right inside the Embed creation
             embed = discord.Embed(
                 title="⚠️ Restricted Role Assigned",
                 description=f"**User:** {after.mention} ({after.name})\n**Role:** {role.mention}",
-                color=0xFF0000 # Red color
+                color=0xFF0000,
+                timestamp=discord.utils.utcnow() # This is the safest 2026 method
             )
             
-            # The Fix: Correctly setting the timestamp
-            embed.set_timestamp()
             embed.set_footer(text=f"User ID: {after.id}")
             
             try:
@@ -60,5 +58,3 @@ async def on_member_update(before, after):
 
 if TOKEN:
     bot.run(TOKEN)
-else:
-    print("❌ ERROR: DISCORD_TOKEN variable is missing in Railway.")
