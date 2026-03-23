@@ -1,7 +1,3 @@
-Here is the final, polished version of your bot.py. I have fixed the AttributeError by ensuring the correct method set_timestamp() is used, and I’ve kept the debug prints so you can see exactly when it's working in your Railway logs.
-
-The Final Fixed bot.py
-Python
 import discord
 import os
 from discord.ext import commands
