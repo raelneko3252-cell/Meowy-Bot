@@ -86,8 +86,18 @@ async def on_message(message):
         guild = message.guild
         print(f"🚨 HONEYPOT TRIGGERED BY: {user.name} ({user.id})")
         
+        # NEW: Delete the spam message immediately so nobody sees it
         try:
-            await guild.ban(user, reason="Triggered the Honeypot spam trap.")
+            await message.delete()
+            print(f"🗑️ Deleted honeypot message from {user.name}")
+        except discord.Forbidden:
+            print("❌ Permission Error: Bot cannot delete the message.")
+        except Exception as e:
+            print(f"❌ Error deleting message: {e}")
+        
+        try:
+            # Setting delete_message_seconds removes their recent history across the server
+            await guild.ban(user, reason="Triggered the Honeypot spam trap.", delete_message_seconds=604800)
             print(f"🔨 Successfully banned spammer: {user.name}")
         except discord.Forbidden:
             print(f"❌ Permission Error: Bot cannot ban {user.name}")
