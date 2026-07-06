@@ -33,15 +33,15 @@ def run_dummy_server():
             self.end_headers()
 
         def log_message(self, format, *args):
-            return # Suppresses annoying ping spam in your logs
+            return 
 
-    # Port 10000 is Render's default, fallback to 7860 or 3000 if needed
     port = int(os.getenv('PORT', 10000))
     server_address = ('0.0.0.0', port)
     httpd = HTTPServer(server_address, HealthCheckHandler)
     print(f"🌐 Internal web server running on port {port}...")
     httpd.serve_forever()
 
+# --- ON READY & EXISTING USER SYNC ---
 @bot.event
 async def on_ready():
     await bot.change_presence(activity=discord.Activity(
@@ -50,15 +50,35 @@ async def on_ready():
     ))
     print(f'✅ Meowy Bot is logged in and active!')
 
+    # --- NEW: EXISTING USERS BACKWARD-SYNC LOOP ---
+    if TWITCH_SUB_ROLE_ID and SUPPORTER_ROLE_ID:
+        print("🔍 Scanning server to sync existing Twitch subscribers...")
+        for guild in bot.guilds:
+            twitch_sub_role = guild.get_role(TWITCH_SUB_ROLE_ID)
+            supporter_role = guild.get_role(SUPPORTER_ROLE_ID)
+            
+            if twitch_sub_role and supporter_role:
+                for member in guild.members:
+                    # If they have the Twitch role but are missing the Supporter role
+                    if twitch_sub_role in member.roles and supporter_role not in member.roles:
+                        try:
+                            await member.add_roles(supporter_role, reason="Retroactive sync for existing Twitch Subs.")
+                            print(f"🎉 Retroactively synchronized Supporter role for: {member.name}")
+                        except discord.Forbidden:
+                            print(f"❌ Permission Error: Can't assign Supporter role to {member.name}. Check role hierarchy!")
+                        except Exception as e:
+                            print(f"❌ Error syncing {member.name}: {e}")
+        print("✅ Retroactive subscriber sync sweep complete!")
+
 @bot.command()
 async def ping(ctx):
     latency = round(bot.latency * 1000)
     await ctx.send(f'🏓 Pong! Latency: {latency}ms')
 
-# --- COMBINED ROLE MONITORING TRACKER ---
+# --- COMBINED ROLE MONITORING TRACKER (FOR REAL-TIME CHANGES) ---
 @bot.event
 async def on_member_update(before, after):
-    # --- 1. EXISTING RESTRICTED ROLE LOGIC ---
+    # --- 1. RESTRICTED ROLE LOGIC ---
     forbidden_role = discord.utils.get(after.guild.roles, id=FORBIDDEN_ROLE_ID)
     if forbidden_role and (forbidden_role in after.roles and forbidden_role not in before.roles):
         log_channel = bot.get_channel(LOG_CHANNEL_ID)
@@ -70,26 +90,20 @@ async def on_member_update(before, after):
                 timestamp=discord.utils.utcnow()
             )
             embed.set_footer(text=f"User ID: {after.id}")
-            try: 
-                await log_channel.send(embed=embed)
-            except Exception as e: 
-                print(f"❌ Failed to send log: {e}")
+            try: await log_channel.send(embed=embed)
+            except Exception as e: print(f"❌ Failed to send log: {e}")
 
-    # --- 2. NEW TWITCH AUTO-SUPPORTER LOGIC ---
+    # --- 2. TWITCH AUTO-SUPPORTER LOGIC ---
     twitch_sub_role = discord.utils.get(after.guild.roles, id=TWITCH_SUB_ROLE_ID)
     supporter_role = discord.utils.get(after.guild.roles, id=SUPPORTER_ROLE_ID)
     
-    # If both roles exist in the server config
     if twitch_sub_role and supporter_role:
-        # Check if they just gained the Twitch Subscriber role
         if twitch_sub_role in after.roles and twitch_sub_role not in before.roles:
-            # Check if they don't already have the Supporter role
             if supporter_role not in after.roles:
                 try:
                     await after.add_roles(supporter_role, reason="Auto-assigned for subscribing on Twitch!")
                     print(f"🎉 Awarded Supporter role to {after.name} for subscribing on Twitch!")
                     
-                    # Log the event to your log channel
                     log_channel = bot.get_channel(LOG_CHANNEL_ID)
                     if log_channel:
                         embed = discord.Embed(
@@ -115,7 +129,6 @@ async def on_message(message):
         guild = message.guild
         print(f"🚨 HONEYPOT TRIGGERED BY: {user.name} ({user.id})")
         
-        # Delete the spam message immediately so nobody sees it
         try:
             await message.delete()
             print(f"🗑️ Deleted honeypot message from {user.name}")
@@ -125,7 +138,6 @@ async def on_message(message):
             print(f"❌ Error deleting message: {e}")
         
         try:
-            # Setting delete_message_seconds removes their recent history across the server
             await guild.ban(user, reason="Triggered the Honeypot spam trap.", delete_message_seconds=604800)
             print(f"🔨 Successfully banned spammer: {user.name}")
         except discord.Forbidden:
@@ -149,9 +161,7 @@ async def on_message(message):
     await bot.process_commands(message)
 
 if TOKEN:
-    # Start the web port in the background so hosting providers stay happy
     threading.Thread(target=run_dummy_server, daemon=True).start()
-    # Connect the bot to Discord
     bot.run(TOKEN)
 else:
     print("❌ ERROR: DISCORD_TOKEN variable is missing.")
