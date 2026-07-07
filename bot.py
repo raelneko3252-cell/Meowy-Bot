@@ -98,6 +98,7 @@ async def on_member_update(before, after):
     supporter_role = discord.utils.get(after.guild.roles, id=SUPPORTER_ROLE_ID)
     
     if twitch_sub_role and supporter_role:
+        # SCENARIO A: They just GAINED the Twitch Sub role -> Give them Supporter
         if twitch_sub_role in after.roles and twitch_sub_role not in before.roles:
             if supporter_role not in after.roles:
                 try:
@@ -117,6 +118,27 @@ async def on_member_update(before, after):
                     print(f"❌ Permission Error: Bot role must be ABOVE the Supporter role to assign it.")
                 except Exception as e:
                     print(f"❌ Error assigning supporter role: {e}")
+
+        # SCENARIO B: They just LOST the Twitch Sub role -> Remove Supporter
+        elif twitch_sub_role not in after.roles and twitch_sub_role in before.roles:
+            if supporter_role in after.roles:
+                try:
+                    await after.remove_roles(supporter_role, reason="Twitch subscription expired or unlinked.")
+                    print(f"📉 Removed Supporter role from {after.name} (Twitch subscription ended).")
+                    
+                    log_channel = bot.get_channel(LOG_CHANNEL_ID)
+                    if log_channel:
+                        embed = discord.Embed(
+                            title="📉 Supporter Role Removed",
+                            description=f"{after.mention} lost the **Supporter** role because their Twitch subscription ended.",
+                            color=0xFFAA00,
+                            timestamp=discord.utils.utcnow()
+                        )
+                        await log_channel.send(embed=embed)
+                except discord.Forbidden:
+                    print(f"❌ Permission Error: Bot role must be ABOVE the Supporter role to remove it.")
+                except Exception as e:
+                    print(f"❌ Error removing supporter role: {e}")
 
 # --- HONEYPOT SPAM TRAP ---
 @bot.event
