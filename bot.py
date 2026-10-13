@@ -53,7 +53,6 @@ async def on_ready():
     ))
     print(f'✅ Meowy Bot is logged in and active!')
 
-    # --- NEW: EXISTING USERS BACKWARD-SYNC LOOP ---
     if TWITCH_SUB_ROLE_ID and SUPPORTER_ROLE_ID:
         print("🔍 Scanning server to sync existing Twitch subscribers...")
         for guild in bot.guilds:
@@ -62,13 +61,12 @@ async def on_ready():
             
             if twitch_sub_role and supporter_role:
                 for member in guild.members:
-                    # If they have the Twitch role but are missing the Supporter role
                     if twitch_sub_role in member.roles and supporter_role not in member.roles:
                         try:
                             await member.add_roles(supporter_role, reason="Retroactive sync for existing Twitch Subs.")
                             print(f"🎉 Retroactively synchronized Supporter role for: {member.name}")
                         except discord.Forbidden:
-                            print(f"❌ Permission Error: Can't assign Supporter role to {member.name}. Check role hierarchy!")
+                            print(f"❌ Permission Error: Can't assign Supporter role to {member.name}.")
                         except Exception as e:
                             print(f"❌ Error syncing {member.name}: {e}")
         print("✅ Retroactive subscriber sync sweep complete!")
@@ -78,10 +76,9 @@ async def ping(ctx):
     latency = round(bot.latency * 1000)
     await ctx.send(f'🏓 Pong! Latency: {latency}ms')
 
-# --- COMBINED ROLE MONITORING TRACKER (FOR REAL-TIME CHANGES) ---
+# --- COMBINED ROLE MONITORING TRACKER ---
 @bot.event
 async def on_member_update(before, after):
-    # --- 1. RESTRICTED ROLE LOGIC ---
     forbidden_role = discord.utils.get(after.guild.roles, id=FORBIDDEN_ROLE_ID)
     if forbidden_role and (forbidden_role in after.roles and forbidden_role not in before.roles):
         log_channel = bot.get_channel(LOG_CHANNEL_ID)
@@ -96,12 +93,10 @@ async def on_member_update(before, after):
             try: await log_channel.send(embed=embed)
             except Exception as e: print(f"❌ Failed to send log: {e}")
 
-    # --- 2. TWITCH AUTO-SUPPORTER LOGIC ---
     twitch_sub_role = discord.utils.get(after.guild.roles, id=TWITCH_SUB_ROLE_ID)
     supporter_role = discord.utils.get(after.guild.roles, id=SUPPORTER_ROLE_ID)
     
     if twitch_sub_role and supporter_role:
-        # SCENARIO A: They just GAINED the Twitch Sub role -> Give them Supporter
         if twitch_sub_role in after.roles and twitch_sub_role not in before.roles:
             if supporter_role not in after.roles:
                 try:
@@ -122,7 +117,6 @@ async def on_member_update(before, after):
                 except Exception as e:
                     print(f"❌ Error assigning supporter role: {e}")
 
-        # SCENARIO B: They just LOST the Twitch Sub role -> Remove Supporter
         elif twitch_sub_role not in after.roles and twitch_sub_role in before.roles:
             if supporter_role in after.roles:
                 try:
@@ -185,16 +179,9 @@ async def on_message(message):
 
     await bot.process_commands(message)
 
-if TOKEN:
-    threading.Thread(target=run_dummy_server, daemon=True).start()
-    bot.run(TOKEN)
-else:
-    print("❌ ERROR: DISCORD_TOKEN variable is missing.")
-
-# --- REACTION ROLES (ADD ROLE WHEN CLICKED) ---
+# --- REACTION ROLES (ADD ROLE) ---
 @bot.event
 async def on_raw_reaction_add(payload):
-    # Ignore reactions from the bot itself
     if payload.user_id == bot.user.id:
         return
 
@@ -206,7 +193,6 @@ async def on_raw_reaction_add(payload):
         role = guild.get_role(REACTION_ROLE_ID)
         member = guild.get_member(payload.user_id)
         
-        # If the member isn't in cache, fetch them from API
         if not member:
             try:
                 member = await guild.fetch_member(payload.user_id)
@@ -223,7 +209,7 @@ async def on_raw_reaction_add(payload):
             except Exception as e:
                 print(f"❌ Error adding reaction role: {e}")
 
-# --- REACTION ROLES (REMOVE ROLE WHEN UNCLICKED) ---
+# --- REACTION ROLES (REMOVE ROLE) ---
 @bot.event
 async def on_raw_reaction_remove(payload):
     if payload.message_id == REACTION_ROLE_MESSAGE_ID:
@@ -249,3 +235,9 @@ async def on_raw_reaction_remove(payload):
                 print("❌ Permission Error: Bot role must be ABOVE the Reaction Role to remove it.")
             except Exception as e:
                 print(f"❌ Error removing reaction role: {e}")
+
+if TOKEN:
+    threading.Thread(target=run_dummy_server, daemon=True).start()
+    bot.run(TOKEN)
+else:
+    print("❌ ERROR: DISCORD_TOKEN variable is missing.")
