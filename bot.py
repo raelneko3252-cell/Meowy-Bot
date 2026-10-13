@@ -11,6 +11,8 @@ LOG_CHANNEL_ID = int(os.getenv('LOG_CHANNEL_ID', 0))
 HONEYPOT_CHANNEL_ID = int(os.getenv('HONEYPOT_CHANNEL_ID', 0))
 SUPPORTER_ROLE_ID = int(os.getenv('SUPPORTER_ROLE_ID', 0))
 TWITCH_SUB_ROLE_ID = int(os.getenv('TWITCH_SUB_ROLE_ID', 0))
+REACTION_ROLE_MESSAGE_ID = int(os.getenv('REACTION_ROLE_MESSAGE_ID', 0))
+REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0))
 
 intents = discord.Intents.default()
 intents.members = True 
@@ -187,3 +189,62 @@ if TOKEN:
     bot.run(TOKEN)
 else:
     print("❌ ERROR: DISCORD_TOKEN variable is missing.")
+
+# --- REACTION ROLES (ADD ROLE WHEN CLICKED) ---
+@bot.event
+async def on_raw_reaction_add(payload):
+    # Ignore reactions from the bot itself
+    if payload.user_id == bot.user.id:
+        return
+
+    if payload.message_id == REACTION_ROLE_MESSAGE_ID:
+        guild = bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+
+        role = guild.get_role(REACTION_ROLE_ID)
+        member = guild.get_member(payload.user_id)
+        
+        # If the member isn't in cache, fetch them from API
+        if not member:
+            try:
+                member = await guild.fetch_member(payload.user_id)
+            except Exception as e:
+                print(f"❌ Could not fetch member for reaction role: {e}")
+                return
+
+        if role and member:
+            try:
+                await member.add_roles(role, reason="Reaction Role Assignment")
+                print(f"✅ Added reaction role to {member.name}")
+            except discord.Forbidden:
+                print("❌ Permission Error: Bot role must be ABOVE the Reaction Role to assign it.")
+            except Exception as e:
+                print(f"❌ Error adding reaction role: {e}")
+
+# --- REACTION ROLES (REMOVE ROLE WHEN UNCLICKED) ---
+@bot.event
+async def on_raw_reaction_remove(payload):
+    if payload.message_id == REACTION_ROLE_MESSAGE_ID:
+        guild = bot.get_guild(payload.guild_id)
+        if not guild:
+            return
+
+        role = guild.get_role(REACTION_ROLE_ID)
+        member = guild.get_member(payload.user_id)
+        
+        if not member:
+            try:
+                member = await guild.fetch_member(payload.user_id)
+            except Exception as e:
+                print(f"❌ Could not fetch member for reaction removal: {e}")
+                return
+
+        if role and member:
+            try:
+                await member.remove_roles(role, reason="Reaction Role Removal")
+                print(f"📉 Removed reaction role from {member.name}")
+            except discord.Forbidden:
+                print("❌ Permission Error: Bot role must be ABOVE the Reaction Role to remove it.")
+            except Exception as e:
+                print(f"❌ Error removing reaction role: {e}")
