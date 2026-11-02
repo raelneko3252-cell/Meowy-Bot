@@ -142,7 +142,7 @@ async def on_member_update(before, after):
 async def handle_sticky_message(channel):
     try:
         # Wait 30 seconds after the last message before posting
-        await asyncio.sleep(60)
+        await asyncio.sleep(30)
 
         # Delete the old sticky message if it exists
         old_msg_id = active_sticky_ids.get(channel.id)
