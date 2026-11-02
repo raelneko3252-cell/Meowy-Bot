@@ -51,7 +51,7 @@ def run_dummy_server():
     print(f"🌐 Internal web server running on port {port}...")
     httpd.serve_forever()
 
-# --- ON READY & EXISTING USER SYNC ---
+# --- ON READY, SYNC SWEEP, & INITIAL STICKY SETUP ---
 @bot.event
 async def on_ready():
     await bot.change_presence(activity=discord.Activity(
@@ -60,6 +60,7 @@ async def on_ready():
     ))
     print(f'✅ Meowy Bot is logged in and active!')
 
+    # 1. Retroactive Twitch Subscriber Sync
     if TWITCH_SUB_ROLE_ID and SUPPORTER_ROLE_ID:
         print("🔍 Scanning server to sync existing Twitch subscribers...")
         for guild in bot.guilds:
@@ -75,6 +76,23 @@ async def on_ready():
                         except Exception as e:
                             print(f"❌ Error syncing {member.name}: {e}")
         print("✅ Retroactive subscriber sync sweep complete!")
+
+    # 2. Initial Sticky Message Post on Startup
+    if STICKY_CHANNEL_ID:
+        channel = bot.get_channel(STICKY_CHANNEL_ID)
+        if channel:
+            try:
+                embed = discord.Embed(
+                    title="📌 Reaction Role Menu",
+                    description=f"React with {REACTION_EMOJI} to this message to automatically claim your new role!",
+                    color=0x5865F2
+                )
+                new_sticky = await channel.send(embed=embed)
+                await new_sticky.add_reaction(REACTION_EMOJI)
+                active_sticky_ids[channel.id] = new_sticky.id
+                print(f"📌 Initial sticky message posted in channel #{channel.name}")
+            except Exception as e:
+                print(f"❌ Failed to post initial sticky message: {e}")
 
 @bot.command()
 async def ping(ctx):
@@ -141,7 +159,7 @@ async def on_member_update(before, after):
 # --- BACKGROUND WORKER FOR STICKY MESSAGE 30-SECOND TIMER ---
 async def handle_sticky_message(channel):
     try:
-        # Wait 30 seconds after the last message before posting
+        # Wait 30 seconds of quiet time before posting
         await asyncio.sleep(30)
 
         # Delete the old sticky message if it exists
@@ -156,7 +174,7 @@ async def handle_sticky_message(channel):
         # Send the new sticky message at the bottom
         embed = discord.Embed(
             title="🥛 Challenge Checkpoint",
-            description=f"React with {REACTION_EMOJI} to this message if you've lost the challenge!",
+            description=f"React with {REACTION_EMOJI} to this message if you've lost the NNN challenge!",
             color=0x5865F2
         )
         new_sticky = await channel.send(embed=embed)
@@ -166,10 +184,10 @@ async def handle_sticky_message(channel):
         except Exception as e:
             print(f"❌ Failed to add sticky reaction: {e}")
 
-        # Save the new message ID
+        # Save the new message ID and clear task reference
         active_sticky_ids[channel.id] = new_sticky.id
+        sticky_tasks.pop(channel.id, None)
     except asyncio.CancelledError:
-        # Task was cancelled because a new message was sent within 30 seconds; timer resets!
         pass
 
 # --- HONEYPOT SPAM TRAP & STICKY MESSAGE MANAGER ---
@@ -208,11 +226,9 @@ async def on_message(message):
 
     # 2. STICKY MESSAGE 30-SECOND TIMER TRIGGER
     elif message.channel.id == STICKY_CHANNEL_ID:
-        # If there's already a timer running for this channel, cancel it so it restarts the 30-second count
         if message.channel.id in sticky_tasks:
             sticky_tasks[message.channel.id].cancel()
 
-        # Start a brand new 30-second background timer
         sticky_tasks[message.channel.id] = asyncio.create_task(handle_sticky_message(message.channel))
 
     await bot.process_commands(message)
