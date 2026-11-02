@@ -178,7 +178,7 @@ async def on_message(message):
         last_time = last_sticky_times.get(message.channel.id, 0)
 
         # Updated to 30 seconds cooldown
-        if current_time - last_time >= 30:
+        if current_time - last_time >= 300:
             last_sticky_times[message.channel.id] = current_time
 
             # Safely fetch and delete the old sticky message by its saved ID
