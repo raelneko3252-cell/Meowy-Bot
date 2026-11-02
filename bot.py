@@ -188,8 +188,8 @@ async def on_message(message):
                     pass 
 
             embed = discord.Embed(
-                title="📌 Reaction Role Menu",
-                description=f"React with {REACTION_EMOJI} to this message to if you've lost the challenge!",
+                title="📌 Challenge Checkpoint",
+                description=f"React with {REACTION_EMOJI} to this message if you've lost the challenge!",
                 color=0x5865F2
             )
             new_sticky = await message.channel.send(embed=embed)
