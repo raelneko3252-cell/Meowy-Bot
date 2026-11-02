@@ -12,10 +12,10 @@ LOG_CHANNEL_ID = int(os.getenv('LOG_CHANNEL_ID', 0))
 HONEYPOT_CHANNEL_ID = int(os.getenv('HONEYPOT_CHANNEL_ID', 0))
 SUPPORTER_ROLE_ID = int(os.getenv('SUPPORTER_ROLE_ID', 0))
 TWITCH_SUB_ROLE_ID = int(os.getenv('TWITCH_SUB_ROLE_ID', 0))
-REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0)) # Old reaction role (if used)
+REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0)) 
 REACTION_EMOJI = os.getenv('REACTION_EMOJI', '🥜')
 STICKY_CHANNEL_ID = int(os.getenv('STICKY_CHANNEL_ID', 0))
-STICKY_REACTION_ROLE_ID = int(os.getenv('STICKY_REACTION_ROLE_ID', 0)) # New separate sticky role
+STICKY_REACTION_ROLE_ID = int(os.getenv('STICKY_REACTION_ROLE_ID', 0)) 
 
 intents = discord.Intents.default()
 intents.members = True 
@@ -24,9 +24,9 @@ intents.reactions = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Dictionary to track the last time the sticky message was re-posted
+# Dictionary to track timestamps and active sticky message IDs per channel
 last_sticky_times = {}
-active_sticky_messages = {}
+active_sticky_ids = {} # Stores channel_id -> message_id
 
 # --- WEB SERVER FOR SERVER HEALTH CHECKS ---
 def run_dummy_server():
@@ -172,23 +172,27 @@ async def on_message(message):
             )
             await log_channel.send(embed=embed)
 
-    # 2. STICKY MESSAGE SYSTEM WITH 15-SECOND COOLDOWN
+    # 2. STICKY MESSAGE SYSTEM WITH 30-SECOND COOLDOWN
     elif message.channel.id == STICKY_CHANNEL_ID:
         current_time = time.time()
         last_time = last_sticky_times.get(message.channel.id, 0)
 
-        if current_time - last_time >= 15:
+        # Updated to 30 seconds cooldown
+        if current_time - last_time >= 30:
             last_sticky_times[message.channel.id] = current_time
 
-            if message.channel.id in active_sticky_messages:
+            # Safely fetch and delete the old sticky message by its saved ID
+            old_msg_id = active_sticky_ids.get(message.channel.id)
+            if old_msg_id:
                 try:
-                    old_msg = active_sticky_messages[message.channel.id]
+                    old_msg = await message.channel.fetch_message(old_msg_id)
                     await old_msg.delete()
                 except Exception:
-                    pass 
+                    pass # Message might already be deleted or missing
 
+            # Send the new sticky message at the bottom
             embed = discord.Embed(
-                title="📌 Challenge Checkpoint",
+                title="🥛 Challenge Checkpoint",
                 description=f"React with {REACTION_EMOJI} to this message if you've lost the challenge!",
                 color=0x5865F2
             )
@@ -199,7 +203,8 @@ async def on_message(message):
             except Exception as e:
                 print(f"❌ Failed to add sticky reaction: {e}")
 
-            active_sticky_messages[message.channel.id] = new_sticky
+            # Save the new message ID securely
+            active_sticky_ids[message.channel.id] = new_sticky.id
 
     await bot.process_commands(message)
 
@@ -209,8 +214,8 @@ async def on_raw_reaction_add(payload):
     if payload.user_id == bot.user.id:
         return
 
-    target_msg = active_sticky_messages.get(payload.channel_id)
-    if target_msg and payload.message_id == target_msg.id:
+    target_msg_id = active_sticky_ids.get(payload.channel_id)
+    if target_msg_id and payload.message_id == target_msg_id:
         emoji_match = False
         if str(payload.emoji.id) == REACTION_EMOJI or str(payload.emoji.name) == REACTION_EMOJI:
             emoji_match = True
@@ -220,7 +225,7 @@ async def on_raw_reaction_add(payload):
             if not guild:
                 return
 
-            role = guild.get_role(STICKY_REACTION_ROLE_ID) # Uses the separate sticky role ID
+            role = guild.get_role(STICKY_REACTION_ROLE_ID) 
             member = guild.get_member(payload.user_id)
             
             if not member:
@@ -242,8 +247,8 @@ async def on_raw_reaction_add(payload):
 # --- REACTION ROLES (REMOVE ROLE) ---
 @bot.event
 async def on_raw_reaction_remove(payload):
-    target_msg = active_sticky_messages.get(payload.channel_id)
-    if target_msg and payload.message_id == target_msg.id:
+    target_msg_id = active_sticky_ids.get(payload.channel_id)
+    if target_msg_id and payload.message_id == target_msg_id:
         emoji_match = False
         if str(payload.emoji.id) == REACTION_EMOJI or str(payload.emoji.name) == REACTION_EMOJI:
             emoji_match = True
@@ -253,7 +258,7 @@ async def on_raw_reaction_remove(payload):
             if not guild:
                 return
 
-            role = guild.get_role(STICKY_REACTION_ROLE_ID) # Uses the separate sticky role ID
+            role = guild.get_role(STICKY_REACTION_ROLE_ID) 
             member = guild.get_member(payload.user_id)
             
             if not member:
