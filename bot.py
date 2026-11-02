@@ -1,7 +1,7 @@
 import discord
 import os
 import threading
-import time
+import asyncio
 from http.server import SimpleHTTPRequestHandler, HTTPServer
 from discord.ext import commands
 
@@ -24,9 +24,9 @@ intents.reactions = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Dictionary to track timestamps and active sticky message IDs per channel
-last_sticky_times = {}
-active_sticky_ids = {} # Stores channel_id -> message_id
+# Track active sticky message IDs and background timers per channel
+active_sticky_ids = {} # channel_id -> message_id
+sticky_tasks = {}      # channel_id -> asyncio.Task
 
 # --- WEB SERVER FOR SERVER HEALTH CHECKS ---
 def run_dummy_server():
@@ -138,6 +138,40 @@ async def on_member_update(before, after):
                 except Exception as e:
                     print(f"❌ Error removing supporter role: {e}")
 
+# --- BACKGROUND WORKER FOR STICKY MESSAGE 30-SECOND TIMER ---
+async def handle_sticky_message(channel):
+    try:
+        # Wait 30 seconds after the last message before posting
+        await asyncio.sleep(60)
+
+        # Delete the old sticky message if it exists
+        old_msg_id = active_sticky_ids.get(channel.id)
+        if old_msg_id:
+            try:
+                old_msg = await channel.fetch_message(old_msg_id)
+                await old_msg.delete()
+            except Exception:
+                pass 
+
+        # Send the new sticky message at the bottom
+        embed = discord.Embed(
+            title="🥛 Challenge Checkpoint",
+            description=f"React with {REACTION_EMOJI} to this message if you've lost the challenge!",
+            color=0x5865F2
+        )
+        new_sticky = await channel.send(embed=embed)
+        
+        try:
+            await new_sticky.add_reaction(REACTION_EMOJI)
+        except Exception as e:
+            print(f"❌ Failed to add sticky reaction: {e}")
+
+        # Save the new message ID
+        active_sticky_ids[channel.id] = new_sticky.id
+    except asyncio.CancelledError:
+        # Task was cancelled because a new message was sent within 30 seconds; timer resets!
+        pass
+
 # --- HONEYPOT SPAM TRAP & STICKY MESSAGE MANAGER ---
 @bot.event
 async def on_message(message):
@@ -172,39 +206,14 @@ async def on_message(message):
             )
             await log_channel.send(embed=embed)
 
-    # 2. STICKY MESSAGE SYSTEM WITH 30-SECOND COOLDOWN
+    # 2. STICKY MESSAGE 30-SECOND TIMER TRIGGER
     elif message.channel.id == STICKY_CHANNEL_ID:
-        current_time = time.time()
-        last_time = last_sticky_times.get(message.channel.id, 0)
+        # If there's already a timer running for this channel, cancel it so it restarts the 30-second count
+        if message.channel.id in sticky_tasks:
+            sticky_tasks[message.channel.id].cancel()
 
-        # Updated to 30 seconds cooldown
-        if current_time - last_time >= 300:
-            last_sticky_times[message.channel.id] = current_time
-
-            # Safely fetch and delete the old sticky message by its saved ID
-            old_msg_id = active_sticky_ids.get(message.channel.id)
-            if old_msg_id:
-                try:
-                    old_msg = await message.channel.fetch_message(old_msg_id)
-                    await old_msg.delete()
-                except Exception:
-                    pass # Message might already be deleted or missing
-
-            # Send the new sticky message at the bottom
-            embed = discord.Embed(
-                title="🥛 Challenge Checkpoint",
-                description=f"React with {REACTION_EMOJI} to this message if you've lost the challenge!",
-                color=0x5865F2
-            )
-            new_sticky = await message.channel.send(embed=embed)
-            
-            try:
-                await new_sticky.add_reaction(REACTION_EMOJI)
-            except Exception as e:
-                print(f"❌ Failed to add sticky reaction: {e}")
-
-            # Save the new message ID securely
-            active_sticky_ids[message.channel.id] = new_sticky.id
+        # Start a brand new 30-second background timer
+        sticky_tasks[message.channel.id] = asyncio.create_task(handle_sticky_message(message.channel))
 
     await bot.process_commands(message)
 
