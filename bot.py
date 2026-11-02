@@ -1,6 +1,7 @@
 import discord
 import os
 import threading
+import time
 from http.server import SimpleHTTPRequestHandler, HTTPServer
 from discord.ext import commands
 
@@ -11,8 +12,10 @@ LOG_CHANNEL_ID = int(os.getenv('LOG_CHANNEL_ID', 0))
 HONEYPOT_CHANNEL_ID = int(os.getenv('HONEYPOT_CHANNEL_ID', 0))
 SUPPORTER_ROLE_ID = int(os.getenv('SUPPORTER_ROLE_ID', 0))
 TWITCH_SUB_ROLE_ID = int(os.getenv('TWITCH_SUB_ROLE_ID', 0))
-REACTION_ROLE_MESSAGE_ID = int(os.getenv('REACTION_ROLE_MESSAGE_ID', 0))
-REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0))
+REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0)) # Old reaction role (if used)
+REACTION_EMOJI = os.getenv('REACTION_EMOJI', '🥜')
+STICKY_CHANNEL_ID = int(os.getenv('STICKY_CHANNEL_ID', 0))
+STICKY_REACTION_ROLE_ID = int(os.getenv('STICKY_REACTION_ROLE_ID', 0)) # New separate sticky role
 
 intents = discord.Intents.default()
 intents.members = True 
@@ -20,6 +23,10 @@ intents.message_content = True
 intents.reactions = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+
+# Dictionary to track the last time the sticky message was re-posted
+last_sticky_times = {}
+active_sticky_messages = {}
 
 # --- WEB SERVER FOR SERVER HEALTH CHECKS ---
 def run_dummy_server():
@@ -65,8 +72,6 @@ async def on_ready():
                         try:
                             await member.add_roles(supporter_role, reason="Retroactive sync for existing Twitch Subs.")
                             print(f"🎉 Retroactively synchronized Supporter role for: {member.name}")
-                        except discord.Forbidden:
-                            print(f"❌ Permission Error: Can't assign Supporter role to {member.name}.")
                         except Exception as e:
                             print(f"❌ Error syncing {member.name}: {e}")
         print("✅ Retroactive subscriber sync sweep complete!")
@@ -112,8 +117,6 @@ async def on_member_update(before, after):
                             timestamp=discord.utils.utcnow()
                         )
                         await log_channel.send(embed=embed)
-                except discord.Forbidden:
-                    print(f"❌ Permission Error: Bot role must be ABOVE the Supporter role to assign it.")
                 except Exception as e:
                     print(f"❌ Error assigning supporter role: {e}")
 
@@ -132,17 +135,16 @@ async def on_member_update(before, after):
                             timestamp=discord.utils.utcnow()
                         )
                         await log_channel.send(embed=embed)
-                except discord.Forbidden:
-                    print(f"❌ Permission Error: Bot role must be ABOVE the Supporter role to remove it.")
                 except Exception as e:
                     print(f"❌ Error removing supporter role: {e}")
 
-# --- HONEYPOT SPAM TRAP ---
+# --- HONEYPOT SPAM TRAP & STICKY MESSAGE MANAGER ---
 @bot.event
 async def on_message(message):
     if message.author == bot.user:
         return
 
+    # 1. HONEYPOT CHECK
     if message.channel.id == HONEYPOT_CHANNEL_ID:
         user = message.author
         guild = message.guild
@@ -150,18 +152,12 @@ async def on_message(message):
         
         try:
             await message.delete()
-            print(f"🗑️ Deleted honeypot message from {user.name}")
-        except discord.Forbidden:
-            print("❌ Permission Error: Bot cannot delete the message.")
         except Exception as e:
             print(f"❌ Error deleting message: {e}")
         
         try:
             await guild.ban(user, reason="Triggered the Honeypot spam trap.", delete_message_seconds=604800)
             print(f"🔨 Successfully banned spammer: {user.name}")
-        except discord.Forbidden:
-            print(f"❌ Permission Error: Bot cannot ban {user.name}")
-            return
         except Exception as e:
             print(f"❌ Error during ban: {e}")
             return
@@ -174,8 +170,36 @@ async def on_message(message):
                 color=0x990000,
                 timestamp=discord.utils.utcnow()
             )
-            embed.set_footer(text=f"Spammer ID: {user.id}")
             await log_channel.send(embed=embed)
+
+    # 2. STICKY MESSAGE SYSTEM WITH 15-SECOND COOLDOWN
+    elif message.channel.id == STICKY_CHANNEL_ID:
+        current_time = time.time()
+        last_time = last_sticky_times.get(message.channel.id, 0)
+
+        if current_time - last_time >= 15:
+            last_sticky_times[message.channel.id] = current_time
+
+            if message.channel.id in active_sticky_messages:
+                try:
+                    old_msg = active_sticky_messages[message.channel.id]
+                    await old_msg.delete()
+                except Exception:
+                    pass 
+
+            embed = discord.Embed(
+                title="📌 Reaction Role Menu",
+                description=f"React with {REACTION_EMOJI} to this message to if you've lost the challenge!",
+                color=0x5865F2
+            )
+            new_sticky = await message.channel.send(embed=embed)
+            
+            try:
+                await new_sticky.add_reaction(REACTION_EMOJI)
+            except Exception as e:
+                print(f"❌ Failed to add sticky reaction: {e}")
+
+            active_sticky_messages[message.channel.id] = new_sticky
 
     await bot.process_commands(message)
 
@@ -185,56 +209,68 @@ async def on_raw_reaction_add(payload):
     if payload.user_id == bot.user.id:
         return
 
-    if payload.message_id == REACTION_ROLE_MESSAGE_ID:
-        guild = bot.get_guild(payload.guild_id)
-        if not guild:
-            return
+    target_msg = active_sticky_messages.get(payload.channel_id)
+    if target_msg and payload.message_id == target_msg.id:
+        emoji_match = False
+        if str(payload.emoji.id) == REACTION_EMOJI or str(payload.emoji.name) == REACTION_EMOJI:
+            emoji_match = True
 
-        role = guild.get_role(REACTION_ROLE_ID)
-        member = guild.get_member(payload.user_id)
-        
-        if not member:
-            try:
-                member = await guild.fetch_member(payload.user_id)
-            except Exception as e:
-                print(f"❌ Could not fetch member for reaction role: {e}")
+        if emoji_match:
+            guild = bot.get_guild(payload.guild_id)
+            if not guild:
                 return
 
-        if role and member:
-            try:
-                await member.add_roles(role, reason="Reaction Role Assignment")
-                print(f"✅ Added reaction role to {member.name}")
-            except discord.Forbidden:
-                print("❌ Permission Error: Bot role must be ABOVE the Reaction Role to assign it.")
-            except Exception as e:
-                print(f"❌ Error adding reaction role: {e}")
+            role = guild.get_role(STICKY_REACTION_ROLE_ID) # Uses the separate sticky role ID
+            member = guild.get_member(payload.user_id)
+            
+            if not member:
+                try:
+                    member = await guild.fetch_member(payload.user_id)
+                except Exception as e:
+                    print(f"❌ Could not fetch member: {e}")
+                    return
+
+            if role and member:
+                try:
+                    await member.add_roles(role, reason="Sticky Reaction Role Assignment")
+                    print(f"✅ Added sticky role to {member.name}")
+                except discord.Forbidden:
+                    print("❌ Permission Error: Bot role must be ABOVE the Sticky Reaction Role.")
+                except Exception as e:
+                    print(f"❌ Error adding role: {e}")
 
 # --- REACTION ROLES (REMOVE ROLE) ---
 @bot.event
 async def on_raw_reaction_remove(payload):
-    if payload.message_id == REACTION_ROLE_MESSAGE_ID:
-        guild = bot.get_guild(payload.guild_id)
-        if not guild:
-            return
+    target_msg = active_sticky_messages.get(payload.channel_id)
+    if target_msg and payload.message_id == target_msg.id:
+        emoji_match = False
+        if str(payload.emoji.id) == REACTION_EMOJI or str(payload.emoji.name) == REACTION_EMOJI:
+            emoji_match = True
 
-        role = guild.get_role(REACTION_ROLE_ID)
-        member = guild.get_member(payload.user_id)
-        
-        if not member:
-            try:
-                member = await guild.fetch_member(payload.user_id)
-            except Exception as e:
-                print(f"❌ Could not fetch member for reaction removal: {e}")
+        if emoji_match:
+            guild = bot.get_guild(payload.guild_id)
+            if not guild:
                 return
 
-        if role and member:
-            try:
-                await member.remove_roles(role, reason="Reaction Role Removal")
-                print(f"📉 Removed reaction role from {member.name}")
-            except discord.Forbidden:
-                print("❌ Permission Error: Bot role must be ABOVE the Reaction Role to remove it.")
-            except Exception as e:
-                print(f"❌ Error removing reaction role: {e}")
+            role = guild.get_role(STICKY_REACTION_ROLE_ID) # Uses the separate sticky role ID
+            member = guild.get_member(payload.user_id)
+            
+            if not member:
+                try:
+                    member = await guild.fetch_member(payload.user_id)
+                except Exception as e:
+                    print(f"❌ Could not fetch member: {e}")
+                    return
+
+            if role and member:
+                try:
+                    await member.remove_roles(role, reason="Sticky Reaction Role Removal")
+                    print(f"📉 Removed sticky role from {member.name}")
+                except discord.Forbidden:
+                    print("❌ Permission Error: Bot role must be ABOVE the Sticky Reaction Role.")
+                except Exception as e:
+                    print(f"❌ Error removing role: {e}")
 
 if TOKEN:
     threading.Thread(target=run_dummy_server, daemon=True).start()
