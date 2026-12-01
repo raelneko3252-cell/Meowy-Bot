@@ -221,12 +221,12 @@ async def leaderboard(ctx):
     user_pts = scores.get(requester_id_str, 0)
 
     if user_rank is not None:
-        your_status = f"Your Goon: **{user_pts}** times (Rank **#{user_rank}** of {len(sorted_scores)})"
+        your_status = f"Your Goon: {user_pts} times (Rank #{user_rank} of {len(sorted_scores)})"
     else:
-        your_status = "Your Goon: **0** (Not ranked yet)"
+        your_status = "Your Goon: 0 (Not ranked yet)"
 
     embed = discord.Embed(
-        title="🏆 Game Leaderboard (Top 10)",
+        title="🏆 Goon Leaderboard (Top 10)",
         description="\n".join(lines),
         color=0xF1C40F
     )
