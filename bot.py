@@ -15,10 +15,8 @@ SUPPORTER_ROLE_ID = int(os.getenv('SUPPORTER_ROLE_ID', 0))
 TWITCH_SUB_ROLE_ID = int(os.getenv('TWITCH_SUB_ROLE_ID', 0))
 REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0))
 REACTION_EMOJI = os.getenv('REACTION_EMOJI', '✅')
-STICKY_CHANNEL_ID = int(os.getenv('STICKY_CHANNEL_ID', 0))
-STICKY_REACTION_ROLE_ID = int(os.getenv('STICKY_REACTION_ROLE_ID', 0))
 
-# New game channel and emoji settings
+# Game channel and emoji settings
 GAME_CHANNEL_ID = int(os.getenv('GAME_CHANNEL_ID', 0))
 GAME_EMOJI = os.getenv('GAME_EMOJI', '🎯')
 SCORES_FILE = 'game_scores.json'
@@ -29,10 +27,6 @@ intents.message_content = True
 intents.reactions = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
-
-# Sticky reaction-role tracking
-active_sticky_ids = {}  # channel_id -> message_id
-sticky_tasks = {}       # channel_id -> asyncio.Task
 
 # Game sticky & score tracking
 active_game_msg_id = None
@@ -163,24 +157,7 @@ async def on_ready():
                             print(f"❌ Error syncing {member.name}: {e}")
         print("✅ Retroactive subscriber sync sweep complete!")
 
-    # 2. Initial Sticky Reaction-Role Message on Startup
-    if STICKY_CHANNEL_ID:
-        channel = bot.get_channel(STICKY_CHANNEL_ID)
-        if channel:
-            try:
-                embed = discord.Embed(
-                    title="🥛 Challenge Checkpoint",
-                    description=f"React with {REACTION_EMOJI} to this message if you've lost the NNN challenge!",
-                    color=0x5865F2
-                )
-                new_sticky = await channel.send(embed=embed)
-                await new_sticky.add_reaction(REACTION_EMOJI)
-                active_sticky_ids[channel.id] = new_sticky.id
-                print(f"📌 Initial sticky message posted in channel #{channel.name}")
-            except Exception as e:
-                print(f"❌ Failed to post initial sticky message: {e}")
-
-    # 3. Initial Game Sticky Message on Startup
+    # 2. Initial Game Sticky Message on Startup
     if GAME_CHANNEL_ID:
         game_channel = bot.get_channel(GAME_CHANNEL_ID)
         if game_channel:
@@ -294,38 +271,7 @@ async def on_member_update(before, after):
                     print(f"❌ Error removing supporter role: {e}")
 
 
-# --- BACKGROUND WORKER FOR STICKY REACTION-ROLE 30-SECOND TIMER ---
-async def handle_sticky_message(channel):
-    try:
-        await asyncio.sleep(30)
-
-        old_msg_id = active_sticky_ids.get(channel.id)
-        if old_msg_id:
-            try:
-                old_msg = await channel.fetch_message(old_msg_id)
-                await old_msg.delete()
-            except Exception:
-                pass
-
-        embed = discord.Embed(
-            title="🥛 Challenge Checkpoint",
-            description=f"React with {REACTION_EMOJI} to this message if you've lost the NNN challenge!",
-            color=0x5865F2
-        )
-        new_sticky = await channel.send(embed=embed)
-
-        try:
-            await new_sticky.add_reaction(REACTION_EMOJI)
-        except Exception as e:
-            print(f"❌ Failed to add sticky reaction: {e}")
-
-        active_sticky_ids[channel.id] = new_sticky.id
-        sticky_tasks.pop(channel.id, None)
-    except asyncio.CancelledError:
-        pass
-
-
-# --- HONEYPOT SPAM TRAP & STICKY TIMERS ---
+# --- HONEYPOT SPAM TRAP & GAME STICKY TIMER ---
 @bot.event
 async def on_message(message):
     global game_sticky_task
@@ -361,14 +307,7 @@ async def on_message(message):
             )
             await log_channel.send(embed=embed)
 
-    # 2. STICKY REACTION-ROLE CHANNEL TIMER (30s quiet time)
-    elif message.channel.id == STICKY_CHANNEL_ID:
-        if message.channel.id in sticky_tasks:
-            sticky_tasks[message.channel.id].cancel()
-
-        sticky_tasks[message.channel.id] = asyncio.create_task(handle_sticky_message(message.channel))
-
-    # 3. GAME CHANNEL STICKY TIMER (30s quiet time)
+    # 2. GAME CHANNEL STICKY TIMER (30s quiet time)
     elif message.channel.id == GAME_CHANNEL_ID:
         if game_sticky_task:
             game_sticky_task.cancel()
@@ -378,13 +317,12 @@ async def on_message(message):
     await bot.process_commands(message)
 
 
-# --- RAW REACTION ADD (REACTION ROLE + GAME POINTS) ---
+# --- RAW REACTION ADD (GAME POINTS) ---
 @bot.event
 async def on_raw_reaction_add(payload):
     if not bot.user or payload.user_id == bot.user.id:
         return
 
-    # A. Game Point Award (+1 once per active sticky cycle)
     if GAME_CHANNEL_ID and payload.channel_id == GAME_CHANNEL_ID and payload.message_id == active_game_msg_id:
         if matches_emoji(payload.emoji, GAME_EMOJI):
             user_key = str(payload.user_id)
@@ -394,43 +332,14 @@ async def on_raw_reaction_add(payload):
                 save_scores(scores)
                 game_awarded_users.add(payload.user_id)
                 print(f"➕ Awarded +1 game point to user {payload.user_id} (Total: {scores[user_key]})")
-        return
-
-    # B. Sticky Reaction Role Assignment
-    target_msg_id = active_sticky_ids.get(payload.channel_id)
-    if target_msg_id and payload.message_id == target_msg_id:
-        if matches_emoji(payload.emoji, REACTION_EMOJI):
-            guild = bot.get_guild(payload.guild_id)
-            if not guild:
-                return
-
-            role = guild.get_role(STICKY_REACTION_ROLE_ID)
-            member = guild.get_member(payload.user_id)
-
-            if not member:
-                try:
-                    member = await guild.fetch_member(payload.user_id)
-                except Exception as e:
-                    print(f"❌ Could not fetch member: {e}")
-                    return
-
-            if role and member:
-                try:
-                    await member.add_roles(role, reason="Sticky Reaction Role Assignment")
-                    print(f"✅ Added sticky role to {member.name}")
-                except discord.Forbidden:
-                    print("❌ Permission Error: Bot role must be ABOVE the Sticky Reaction Role.")
-                except Exception as e:
-                    print(f"❌ Error adding role: {e}")
 
 
-# --- RAW REACTION REMOVE (REACTION ROLE REMOVAL + GAME POINT REMOVAL) ---
+# --- RAW REACTION REMOVE (GAME POINT REMOVAL) ---
 @bot.event
 async def on_raw_reaction_remove(payload):
     if bot.user and payload.user_id == bot.user.id:
         return
 
-    # A. Game Point Removal (-1 if they previously earned +1 on this active sticky cycle)
     if GAME_CHANNEL_ID and payload.channel_id == GAME_CHANNEL_ID and payload.message_id == active_game_msg_id:
         if matches_emoji(payload.emoji, GAME_EMOJI):
             user_key = str(payload.user_id)
@@ -441,34 +350,6 @@ async def on_raw_reaction_remove(payload):
                 save_scores(scores)
                 game_awarded_users.remove(payload.user_id)
                 print(f"➖ Removed 1 game point from user {payload.user_id} (Total: {new_score})")
-        return
-
-    # B. Sticky Reaction Role Removal
-    target_msg_id = active_sticky_ids.get(payload.channel_id)
-    if target_msg_id and payload.message_id == target_msg_id:
-        if matches_emoji(payload.emoji, REACTION_EMOJI):
-            guild = bot.get_guild(payload.guild_id)
-            if not guild:
-                return
-
-            role = guild.get_role(STICKY_REACTION_ROLE_ID)
-            member = guild.get_member(payload.user_id)
-
-            if not member:
-                try:
-                    member = await guild.fetch_member(payload.user_id)
-                except Exception as e:
-                    print(f"❌ Could not fetch member: {e}")
-                    return
-
-            if role and member:
-                try:
-                    await member.remove_roles(role, reason="Sticky Reaction Role Removal")
-                    print(f"📉 Removed sticky role from {member.name}")
-                except discord.Forbidden:
-                    print("❌ Permission Error: Bot role must be ABOVE the Sticky Reaction Role.")
-                except Exception as e:
-                    print(f"❌ Error removing role: {e}")
 
 
 if TOKEN:
