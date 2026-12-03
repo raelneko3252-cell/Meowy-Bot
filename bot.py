@@ -2,6 +2,9 @@ import asyncio
 import json
 import os
 import threading
+import time
+import urllib.error
+import urllib.request
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import discord
 from discord.ext import commands
@@ -16,10 +19,13 @@ TWITCH_SUB_ROLE_ID = int(os.getenv('TWITCH_SUB_ROLE_ID', 0))
 REACTION_ROLE_ID = int(os.getenv('REACTION_ROLE_ID', 0))
 REACTION_EMOJI = os.getenv('REACTION_EMOJI', '✅')
 
-# Game channel and emoji settings
+# Game channel, emoji, and GitHub Gist persistence settings
 GAME_CHANNEL_ID = int(os.getenv('GAME_CHANNEL_ID', 0))
 GAME_EMOJI = os.getenv('GAME_EMOJI', '🎯')
-SCORES_FILE = 'game_scores.json'
+GIST_ID = os.getenv('GIST_ID', '').strip()
+GITHUB_TOKEN = os.getenv('GITHUB_TOKEN', '').strip()
+SCORES_FILENAME = 'game_scores.json'
+STICKY_QUIET_SECONDS = 30
 
 intents = discord.Intents.default()
 intents.members = True
@@ -30,31 +36,83 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Game sticky & score tracking
 active_game_msg_id = None
-game_sticky_task = None
+last_game_msg_time = None
+game_sticky_needs_post = False
+game_watcher_started = False
 game_awarded_users = set()  # user_ids awarded on the current active game message cycle
-file_lock = threading.Lock()
+gist_lock = threading.Lock()
 
 
-def load_scores():
-    if not os.path.exists(SCORES_FILE):
+def _gist_request(method, url, payload=None):
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "MeowyBot/1.0",
+    }
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def load_scores_sync():
+    if not GIST_ID or not GITHUB_TOKEN:
+        print("⚠️ GIST_ID or GITHUB_TOKEN missing; scores cannot be loaded from Gist.")
         return {}
+    url = f"https://api.github.com/gists/{GIST_ID}"
     try:
-        with file_lock:
-            with open(SCORES_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                return {str(k): int(v) for k, v in data.items()}
+        with gist_lock:
+            gist_data = _gist_request("GET", url)
+        files = gist_data.get("files", {})
+        target_file = files.get(SCORES_FILENAME) or next(iter(files.values()), None)
+        if not target_file:
+            return {}
+        raw_content = target_file.get("content") or "{}"
+        parsed = json.loads(raw_content)
+        return {str(k): int(v) for k, v in parsed.items()}
+    except urllib.error.HTTPError as e:
+        print(f"❌ GitHub Gist HTTP error on load ({e.code}): {e.reason}")
+        return {}
     except Exception as e:
-        print(f"❌ Failed to load {SCORES_FILE}: {e}")
+        print(f"❌ Failed to load scores from GitHub Gist: {e}")
         return {}
 
 
-def save_scores(scores):
+def save_scores_sync(scores):
+    if not GIST_ID or not GITHUB_TOKEN:
+        print("⚠️ GIST_ID or GITHUB_TOKEN missing; scores were not saved to Gist.")
+        return False
+    url = f"https://api.github.com/gists/{GIST_ID}"
+    payload = {
+        "files": {
+            SCORES_FILENAME: {
+                "content": json.dumps(scores, indent=2)
+            }
+        }
+    }
     try:
-        with file_lock:
-            with open(SCORES_FILE, 'w', encoding='utf-8') as f:
-                json.dump(scores, f, indent=2)
+        with gist_lock:
+            _gist_request("PATCH", url, payload=payload)
+        return True
+    except urllib.error.HTTPError as e:
+        print(f"❌ GitHub Gist HTTP error on save ({e.code}): {e.reason}")
+        return False
     except Exception as e:
-        print(f"❌ Failed to save {SCORES_FILE}: {e}")
+        print(f"❌ Failed to save scores to GitHub Gist: {e}")
+        return False
+
+
+async def load_scores():
+    return await asyncio.to_thread(load_scores_sync)
+
+
+async def save_scores(scores):
+    return await asyncio.to_thread(save_scores_sync, scores)
 
 
 def matches_emoji(payload_emoji, configured_emoji):
@@ -87,15 +145,38 @@ def run_dummy_server():
     httpd.serve_forever()
 
 
-async def post_game_sticky(channel):
-    global active_game_msg_id, game_awarded_users
+async def delete_old_game_sticky(channel):
+    global active_game_msg_id
 
     if active_game_msg_id:
         try:
             old_msg = await channel.fetch_message(active_game_msg_id)
             await old_msg.delete()
-        except Exception:
-            pass
+            print(f"🗑️ Deleted old game sticky message {active_game_msg_id}")
+        except discord.NotFound:
+            print(f"ℹ️ Old game sticky message {active_game_msg_id} already deleted.")
+        except discord.Forbidden:
+            print("❌ Permission Error: Bot needs 'Manage Messages' in the game channel to delete old sticky messages.")
+        except Exception as e:
+            print(f"❌ Failed to delete old game sticky message {active_game_msg_id}: {e}")
+
+    try:
+        async for msg in channel.history(limit=15):
+            if bot.user and msg.author.id == bot.user.id and msg.id != active_game_msg_id:
+                if msg.embeds and msg.embeds[0].title == "💦 Goon Checkpoint":
+                    try:
+                        await msg.delete()
+                        print(f"🗑️ Cleaned up leftover game sticky message {msg.id}")
+                    except Exception:
+                        pass
+    except Exception as e:
+        print(f"⚠️ Could not scan channel history for leftover sticky messages: {e}")
+
+
+async def post_game_sticky(channel):
+    global active_game_msg_id, game_awarded_users
+
+    await delete_old_game_sticky(channel)
 
     embed = discord.Embed(
         title="💦 Goon Checkpoint",
@@ -107,38 +188,49 @@ async def post_game_sticky(channel):
         color=0x00B0F4
     )
     new_msg = await channel.send(embed=embed)
+    active_game_msg_id = new_msg.id
+    game_awarded_users = set()
+
     try:
         await new_msg.add_reaction(GAME_EMOJI)
     except Exception as e:
         print(f"❌ Failed to add game reaction: {e}")
 
-    active_game_msg_id = new_msg.id
-    game_awarded_users = set()
 
+async def game_sticky_loop():
+    global last_game_msg_time, game_sticky_needs_post
 
-async def handle_game_sticky_timer(channel):
-    global game_sticky_task
-    try:
-        await asyncio.sleep(30)
-        await post_game_sticky(channel)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        game_sticky_task = None
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            if GAME_CHANNEL_ID and game_sticky_needs_post and last_game_msg_time is not None:
+                elapsed = time.monotonic() - last_game_msg_time
+                if elapsed >= STICKY_QUIET_SECONDS:
+                    channel = bot.get_channel(GAME_CHANNEL_ID) or await bot.fetch_channel(GAME_CHANNEL_ID)
+                    game_sticky_needs_post = False
+                    last_game_msg_time = None
+                    if channel:
+                        await post_game_sticky(channel)
+        except Exception as e:
+            print(f"❌ Error in game_sticky_loop: {e}")
+
+        await asyncio.sleep(1)
 
 
 # --- ON READY, SYNC SWEEP, & INITIAL STICKY SETUP ---
 @bot.event
 async def on_ready():
+    global game_watcher_started
+
     await bot.change_presence(activity=discord.Activity(
         type=discord.ActivityType.watching,
         name="for roles & points"
     ))
     print("✅ Meowy Bot is logged in and active!")
 
-    # Ensure score file exists on startup
-    if not os.path.exists(SCORES_FILE):
-        save_scores({})
+    # Verify Gist connection on startup
+    initial_scores = await load_scores()
+    print(f"☁️ Loaded {len(initial_scores)} player score(s) from GitHub Gist.")
 
     # 1. Retroactive Twitch Subscriber Sync
     if TWITCH_SUB_ROLE_ID and SUPPORTER_ROLE_ID:
@@ -157,15 +249,19 @@ async def on_ready():
                             print(f"❌ Error syncing {member.name}: {e}")
         print("✅ Retroactive subscriber sync sweep complete!")
 
-    # 2. Initial Game Sticky Message on Startup
+    # 2. Initial Game Sticky Message on Startup & Start 30s Quiet Watcher
     if GAME_CHANNEL_ID:
-        game_channel = bot.get_channel(GAME_CHANNEL_ID)
-        if game_channel:
-            try:
+        try:
+            game_channel = bot.get_channel(GAME_CHANNEL_ID) or await bot.fetch_channel(GAME_CHANNEL_ID)
+            if game_channel:
                 await post_game_sticky(game_channel)
                 print(f"Goon Channel #{game_channel.name}")
-            except Exception as e:
-                print(f"❌ Failed to post initial game sticky message: {e}")
+        except Exception as e:
+            print(f"❌ Failed to post initial game sticky message: {e}")
+
+        if not game_watcher_started:
+            game_watcher_started = True
+            bot.loop.create_task(game_sticky_loop())
 
 
 @bot.command()
@@ -179,7 +275,7 @@ async def leaderboard(ctx):
     if not GAME_CHANNEL_ID or ctx.channel.id != GAME_CHANNEL_ID:
         return
 
-    scores = load_scores()
+    scores = await load_scores()
     if not scores:
         await ctx.send("📊 No goons recorded yet. React to the game message to earn goons!")
         return
@@ -274,7 +370,7 @@ async def on_member_update(before, after):
 # --- HONEYPOT SPAM TRAP & GAME STICKY TIMER ---
 @bot.event
 async def on_message(message):
-    global game_sticky_task
+    global last_game_msg_time, game_sticky_needs_post
 
     if message.author.bot:
         return
@@ -307,12 +403,10 @@ async def on_message(message):
             )
             await log_channel.send(embed=embed)
 
-    # 2. GAME CHANNEL STICKY TIMER (30s quiet time)
-    elif message.channel.id == GAME_CHANNEL_ID:
-        if game_sticky_task:
-            game_sticky_task.cancel()
-
-        game_sticky_task = asyncio.create_task(handle_game_sticky_timer(message.channel))
+    # 2. GAME CHANNEL STICKY TIMER (30s quiet time after latest human message)
+    elif GAME_CHANNEL_ID and message.channel.id == GAME_CHANNEL_ID:
+        last_game_msg_time = time.monotonic()
+        game_sticky_needs_post = True
 
     await bot.process_commands(message)
 
@@ -327,11 +421,12 @@ async def on_raw_reaction_add(payload):
         if matches_emoji(payload.emoji, GAME_EMOJI):
             user_key = str(payload.user_id)
             if payload.user_id not in game_awarded_users:
-                scores = load_scores()
-                scores[user_key] = scores.get(user_key, 0) + 1
-                save_scores(scores)
-                game_awarded_users.add(payload.user_id)
-                print(f"➕ Awarded +1 game point to user {payload.user_id} (Total: {scores[user_key]})")
+                scores = await load_scores()
+                new_score = scores.get(user_key, 0) + 1
+                scores[user_key] = new_score
+                if await save_scores(scores):
+                    game_awarded_users.add(payload.user_id)
+                    print(f"➕ Awarded +1 game point to user {payload.user_id} (Total: {new_score})")
 
 
 # --- RAW REACTION REMOVE (GAME POINT REMOVAL) ---
@@ -344,12 +439,12 @@ async def on_raw_reaction_remove(payload):
         if matches_emoji(payload.emoji, GAME_EMOJI):
             user_key = str(payload.user_id)
             if payload.user_id in game_awarded_users:
-                scores = load_scores()
+                scores = await load_scores()
                 new_score = max(0, scores.get(user_key, 0) - 1)
                 scores[user_key] = new_score
-                save_scores(scores)
-                game_awarded_users.remove(payload.user_id)
-                print(f"➖ Removed 1 game point from user {payload.user_id} (Total: {new_score})")
+                if await save_scores(scores):
+                    game_awarded_users.remove(payload.user_id)
+                    print(f"➖ Removed 1 game point from user {payload.user_id} (Total: {new_score})")
 
 
 if TOKEN:
